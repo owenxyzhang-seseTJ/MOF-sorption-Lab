@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files
 
 project_dir = Path.cwd()
 icon_path = project_dir / "static" / "mof-sorption-lab-icon.ico"
@@ -10,7 +11,7 @@ datas = [
     ("templates", "templates"),
     ("static", "static"),
     ("MANUAL.md", "."),
-]
+] + collect_data_files("pygaps.data")
 
 hiddenimports = [
     "waitress",

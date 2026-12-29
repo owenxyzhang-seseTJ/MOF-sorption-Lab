@@ -133,29 +133,27 @@ function chemicalFormulaToHtml(formula = "") {
   return formula.replace(/([A-Za-z\)])(\d+)/g, "$1<sub>$2</sub>");
 }
 
+const numberFormats = new Map();
+
 function formatNumber(value, digits = 4) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "—";
-  return Number(value).toLocaleString("zh-CN", {
-    maximumFractionDigits: digits,
-    minimumFractionDigits: 0,
-  });
+  if (!numberFormats.has(digits)) {
+    numberFormats.set(digits, new Intl.NumberFormat("zh-CN", { maximumFractionDigits: digits, minimumFractionDigits: 0 }));
+  }
+  return numberFormats.get(digits).format(Number(value));
 }
 
 function parseDelimitedText(text) {
-  const rows = text
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const parts = line.split(/[\t,\s;]+/).filter(Boolean);
-      return parts.slice(0, 2).map(Number);
-    })
-    .filter((parts) => parts.length === 2 && parts.every((value) => Number.isFinite(value)));
-  return {
-    pressure: rows.map((row) => row[0]),
-    loading: rows.map((row) => row[1]),
-  };
+  const pressure = [], loading = [];
+  for (const line of text.trim().split(/\r?\n/)) {
+    const [p, n] = line.split(/[\s,;]+/).filter(Boolean);
+    const x = Number(p), y = Number(n);
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      pressure.push(x);
+      loading.push(y);
+    }
+  }
+  return { pressure, loading };
 }
 
 function renderSimplePreview(tbody, pressure = [], loading = []) {
@@ -174,6 +172,14 @@ async function fetchJson(url, options = {}) {
     throw new Error(data.error || "请求失败");
   }
   return data;
+}
+
+function postJson(url, payload) {
+  return fetchJson(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 function activateRoute(routeName) {
@@ -812,7 +818,8 @@ function syncTraceEditor(scope) {
   plotSelect.value = currentPlotId;
   const currentPlot = state.plotRegistry[currentPlotId];
   const traceList = currentPlot.traces || [];
-  const selectedTraceIndex = traceList[Number(panel.dataset.selectedTraceIndex || 0)] ? Number(panel.dataset.selectedTraceIndex) : 0;
+  const requestedIndex = Number(panel.dataset.selectedTraceIndex);
+  const selectedTraceIndex = traceList[requestedIndex] ? requestedIndex : 0;
   panel.dataset.selectedTraceIndex = String(selectedTraceIndex);
   traceSelect.innerHTML = traceList.length
     ? traceList.map((trace, index) => `<option value="${index}">${trace.name || `Trace ${index + 1}`}</option>`).join("")
@@ -830,66 +837,46 @@ function syncTraceEditor(scope) {
   panel.dataset.syncing = "1";
   qsa("[data-trace-style-key]", panel).forEach((input) => {
     const key = input.dataset.traceStyleKey;
-    const effectiveValue = {
-      markerSymbol: appearance.markerSymbol,
-      markerSize: appearance.markerSize,
-      markerColor: appearance.markerColor,
-      lineColor: appearance.lineColor,
-      lineWidth: appearance.lineWidth,
-      lineDash: appearance.lineDash,
-    }[key];
-    input.value = effectiveValue ?? "";
+    input.value = appearance[key] ?? "";
   });
-  qsa("[data-trace-role='marker']", panel).forEach((field) => {
-    field.classList.toggle("field-disabled", !appearance.markerEnabled);
-    qsa("input, select", field).forEach((control) => {
-      control.disabled = !appearance.markerEnabled;
+  for (const role of ["marker", "line"]) {
+    const disabled = !appearance[`${role}Enabled`];
+    qsa(`[data-trace-role='${role}']`, panel).forEach((field) => {
+      field.classList.toggle("field-disabled", disabled);
+      qsa("input, select", field).forEach((control) => { control.disabled = disabled; });
     });
-  });
-  qsa("[data-trace-role='line']", panel).forEach((field) => {
-    field.classList.toggle("field-disabled", !appearance.lineEnabled);
-    qsa("input, select", field).forEach((control) => {
-      control.disabled = !appearance.lineEnabled;
-    });
-  });
+  }
   note.textContent = `${plotTitleFor(currentPlotId)}: ${trace.name || `Trace ${selectedTraceIndex + 1}`}。如果这一条是数据点与拟合线中的某一条，现在可以单独改颜色、点形和线型。`;
   panel.dataset.syncing = "0";
 }
 
-function qstPayload() {
-  const adsorbate = qs("#qst-adsorbate").value.trim();
+function readDataset(panel, preview) {
+  const parsed = parseDelimitedText(qs(".dataset-textarea", panel).value);
+  if (preview) renderSimplePreview(qs(".dataset-preview", panel), parsed.pressure, parsed.loading);
   return {
-    method: qs("#qst-method").value,
-    datasets: qsa("#qst-datasets .dataset-card").map((panel) => {
-      const parsed = parseDelimitedText(qs(".dataset-textarea", panel).value);
-      return {
-        adsorbate,
-        temperature: Number(qs(".dataset-temperature", panel).value),
-        pressureUnit: qs(".pressure-unit-select", panel).value,
-        loadingUnit: qs(".loading-unit-select", panel).value,
-        pressure: parsed.pressure,
-        loading: parsed.loading,
-      };
-    }),
+    temperature: Number(qs(".dataset-temperature", panel).value),
+    pressureUnit: qs(".pressure-unit-select", panel).value,
+    loadingUnit: qs(".loading-unit-select", panel).value,
+    ...parsed,
   };
 }
 
-function iastPayload() {
-  const components = qsa("#iast-components .dataset-card").map((panel) => {
-    const parsed = parseDelimitedText(qs(".dataset-textarea", panel).value);
-    return {
+function qstPayload(preview = false) {
+  const adsorbate = qs("#qst-adsorbate").value.trim();
+  return {
+    method: qs("#qst-method").value,
+    datasets: qsa("#qst-datasets .dataset-card").map((panel) => ({ adsorbate, ...readDataset(panel, preview) })),
+  };
+}
+
+function iastPayload(preview = false) {
+  return {
+    components: qsa("#iast-components .dataset-card").map((panel) => ({
       label: qs(".component-label", panel).value.trim(),
       adsorbate: qs(".component-adsorbate", panel).value.trim(),
       model: qs(".component-model", panel).value,
-      temperature: Number(qs(".dataset-temperature", panel).value),
-      pressureUnit: qs(".pressure-unit-select", panel).value,
-      loadingUnit: qs(".loading-unit-select", panel).value,
-      pressure: parsed.pressure,
-      loading: parsed.loading,
-    };
-  });
-  return {
-    components,
+      ...readDataset(panel, preview),
+    })),
     gasFractions: qs("#iast-fractions").value.split(/[,;\s]+/).filter(Boolean).map(Number),
     totalPressures: qs("#iast-total-pressures").value.split(/[,;\s]+/).filter(Boolean).map(Number),
     totalPressureUnit: qs("#iast-total-pressure-unit").value,
@@ -980,11 +967,7 @@ async function runIsotherm(event) {
       pressure: parsed.pressure,
       loading: parsed.loading,
     };
-    const result = await fetchJson("/api/isotherm-fit", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const result = await postJson("/api/isotherm-fit", payload);
     state.results.isotherm = result;
     qs("#isotherm-r2").textContent = formatNumber(result.r2, 5);
     qs("#isotherm-rmse").textContent = formatNumber(result.rmse, 5);
@@ -1016,16 +999,8 @@ async function runQst() {
   const status = qs("#qst-status");
   setStatus(status, "正在计算 Qst…");
   try {
-    const payload = qstPayload();
-    qsa("#qst-datasets .dataset-card").forEach((panel) => {
-      const parsed = parseDelimitedText(qs(".dataset-textarea", panel).value);
-      renderSimplePreview(qs(".dataset-preview", panel), parsed.pressure, parsed.loading);
-    });
-    const result = await fetchJson("/api/qst", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const payload = qstPayload(true);
+    const result = await postJson("/api/qst", payload);
     state.results.qst = result;
     const tbody = qs("#qst-table");
     tbody.innerHTML = "";
@@ -1069,16 +1044,8 @@ async function runIast() {
   const status = qs("#iast-status");
   setStatus(status, "正在运行 IAST…");
   try {
-    const payload = iastPayload();
-    qsa("#iast-components .dataset-card").forEach((panel) => {
-      const parsed = parseDelimitedText(qs(".dataset-textarea", panel).value);
-      renderSimplePreview(qs(".dataset-preview", panel), parsed.pressure, parsed.loading);
-    });
-    const result = await fetchJson("/api/iast", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const payload = iastPayload(true);
+    const result = await postJson("/api/iast", payload);
     state.results.iast = result;
     const keys = Object.keys(result.results[0] || {});
     qs("#iast-table-head").innerHTML = `<tr>${keys.map((key) => `<th>${key}</th>`).join("")}</tr>`;
@@ -1147,11 +1114,7 @@ async function runBet(event) {
       pressure: parsed.pressure,
       loading: parsed.loading,
     };
-    const result = await fetchJson("/api/bet-psd", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const result = await postJson("/api/bet-psd", payload);
     state.results.bet = result;
     qs("#bet-area").textContent = `${formatNumber(result.bet.area_m2_g, 4)} m²/g`;
     qs("#bet-c").textContent = formatNumber(result.bet.c_const, 4);

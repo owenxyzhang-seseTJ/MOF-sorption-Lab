@@ -650,6 +650,10 @@ def safe_float(value) -> float | None:
 
 def load_pygaps_adsorbates() -> tuple[list[dict], dict[str, dict]]:
     adsorbate_path = VENDOR_DIR / "pygaps" / "data" / "adsorbates.json"
+    if not adsorbate_path.is_file():
+        from importlib.resources import files
+
+        adsorbate_path = files("pygaps.data") / "adsorbates.json"
     items = json.loads(adsorbate_path.read_text(encoding="utf-8"))
     alias_lookup: dict[str, dict] = {}
     for item in items:
@@ -694,8 +698,7 @@ def build_adsorbate_library() -> list[dict]:
             "aliases": sorted(set(blueprint["lookup"] + [blueprint["zh"], blueprint["en"], blueprint["formula"]])),
             "note": blueprint.get("note", ""),
         }
-        manual = blueprint.get("manual", {})
-        entry.update({key: manual.get(key, entry.get(key)) for key in manual})
+        entry.update(blueprint.get("manual", {}))
         library.append(entry)
     return library
 
@@ -706,6 +709,15 @@ for item in ADSORBATE_LIBRARY:
     for alias in item["aliases"]:
         ADSORBATE_LOOKUP[normalize_text(alias)] = item
     ADSORBATE_LOOKUP[normalize_text(item["formula"])] = item
+
+
+_ADSORBATE_SEARCH = [
+    (item, {normalize_text(token) for token in
+            (item["zh"], item["en"], item["formula"], item["key"], *item["aliases"]) if token})
+    for item in ADSORBATE_LIBRARY
+]
+_RELATIVE_KEYS = {normalize_text(value) for value in RELATIVE_UNITS}
+_BET_KEYS = {(normalize_text(name), temp) for name, temp in BET_ALLOWED}
 
 
 def find_adsorbate(token: str | None) -> dict | None:
@@ -725,19 +737,14 @@ def saturation_pressure_bar(adsorbate_name: str, temperature_k: float) -> float:
 def convert_pressure(values, unit: str, target: str, adsorbate: str | None = None, temperature: float | None = None):
     unit_key = normalize_text(unit)
     arr = np.asarray(values, dtype=float)
-    if unit_key in {normalize_text(value) for value in RELATIVE_UNITS}:
+    if unit_key in _RELATIVE_KEYS:
         mode = "relative"
         converted = arr
     else:
-        canonical = None
-        for pressure_unit in PRESSURE_FACTORS_BAR:
-            if unit_key == normalize_text(pressure_unit):
-                canonical = pressure_unit
-                break
-        if not canonical:
+        if unit_key not in PRESSURE_FACTORS_BAR:
             raise ValueError(f"暂不支持压力单位：{unit}")
         mode = "absolute"
-        converted = arr * PRESSURE_FACTORS_BAR[canonical]
+        converted = arr * PRESSURE_FACTORS_BAR[unit_key]
     if target == mode:
         return converted
     if adsorbate is None or temperature is None:
@@ -750,17 +757,20 @@ def convert_pressure(values, unit: str, target: str, adsorbate: str | None = Non
 
 def convert_loading(values, unit: str):
     unit_key = normalize_text(unit)
-    canonical = None
-    for loading_unit in LOADING_FACTORS_MMOL_G:
-        if unit_key == normalize_text(loading_unit):
-            canonical = loading_unit
-            break
-    if not canonical:
+    if unit_key not in LOADING_FACTORS_MMOL_G:
         raise ValueError(f"暂不支持吸附量单位：{unit}")
-    return np.asarray(values, dtype=float) * LOADING_FACTORS_MMOL_G[canonical]
+    return np.asarray(values, dtype=float) * LOADING_FACTORS_MMOL_G[unit_key]
 
 
 def clean_xy(pressure, loading):
+    if (type(pressure) is type(loading) is np.ndarray and pressure.ndim == 1
+            and pressure.shape == loading.shape and pressure.dtype == loading.dtype == float):
+        valid = np.isfinite(pressure) & np.isfinite(loading) & (pressure >= 0)
+        order = np.flatnonzero(valid)
+        if len(order) < 3:
+            raise ValueError("至少需要 3 个有效数据点。")
+        order = order[np.argsort(pressure[order])]
+        return pressure[order], loading[order]
     frame = pd.DataFrame({"pressure": pressure, "loading": loading})
     frame = frame.replace([np.inf, -np.inf], np.nan).dropna()
     frame = frame[frame["pressure"] >= 0]
@@ -1008,8 +1018,12 @@ def build_selected_dataset(candidate_map: dict[str, dict], pressure_id: str, loa
     loading_candidate = candidate_map.get(loading_id)
     if not pressure_candidate or not loading_candidate:
         raise ValueError("未找到所选列。")
-    pressure = numeric_series_from_values(pressure_candidate["values"])
-    loading = numeric_series_from_values(loading_candidate["values"])
+    return _selected_data(pressure_candidate, loading_candidate, pressure_id, loading_id,
+                          numeric_series_from_values(pressure_candidate["values"]),
+                          numeric_series_from_values(loading_candidate["values"]))
+
+
+def _selected_data(pressure_candidate, loading_candidate, pressure_id, loading_id, pressure, loading):
     paired = pd.DataFrame({"pressure": pressure, "loading": loading}).dropna()
     if len(paired) < 3:
         raise ValueError("所选压力列与吸附量列的有效重叠数据不足。")
@@ -1033,7 +1047,7 @@ def inspect_numeric_table(raw_frame: pd.DataFrame, selected_sheet: str) -> dict:
     frame, block_start, block_end, header_row = detect_numeric_block(raw_frame)
     data_region = frame.iloc[block_start:block_end + 1].reset_index(drop=True)
     candidates = []
-    candidate_map = {}
+    numeric = {}
     threshold = max(3, math.ceil(len(data_region) * 0.55))
     for column in data_region.columns:
         series = numeric_series_from_values(data_region[column])
@@ -1048,39 +1062,34 @@ def inspect_numeric_table(raw_frame: pd.DataFrame, selected_sheet: str) -> dict:
             "label": label,
             "column_index": int(column) if isinstance(column, int) else str(column),
             "numeric_count": numeric_count,
-            "values": [safe_float(value) if pd.notna(value) else None for value in series.tolist()],
-            "unit_guess": "mmol/g",
             "role_guess": "loading",
             "branch_guess": branch_guess_from_label(label),
         }
+        values = [safe_float(value) for value in series.tolist()]
+        candidate["unit_guess"] = "mmol/g"
+        candidate["preview"] = [value for value in values[:12] if value is not None]
+        candidate["values"] = values
         candidates.append(candidate)
-        candidate_map[candidate["id"]] = candidate
+        numeric[candidate["id"]] = numeric_series_from_values(candidate["values"])
     if len(candidates) < 2:
         raise ValueError("文件中至少需要两列可用的数值列。")
-    pressure_candidates = sorted(
-        candidates,
-        key=lambda item: pressure_score(item["label"], numeric_series_from_values(item["values"])),
-        reverse=True,
-    )
-    selected_pressure = pressure_candidates[0]
+    selected_pressure = max(candidates, key=lambda item: pressure_score(item["label"], numeric[item["id"]]))
+    pressure_id = selected_pressure["id"]
     selected_pressure["role_guess"] = "pressure"
     selected_pressure["unit_guess"] = infer_pressure_unit(selected_pressure["label"])
-    pressure_series = numeric_series_from_values(selected_pressure["values"])
-    for candidate in candidates:
-        if candidate["id"] == selected_pressure["id"]:
-            continue
-        candidate["role_guess"] = "loading"
+    loading_candidates = [item for item in candidates if item["id"] != pressure_id]
+    for candidate in loading_candidates:
         candidate["unit_guess"] = infer_loading_unit(candidate["label"])
-    loading_candidates = sorted(
-        [item for item in candidates if item["id"] != selected_pressure["id"]],
+    selected_loading = max(
+        loading_candidates,
         key=lambda item: (
             "adsorption" in item["branch_guess"],
-            loading_score(item["label"], numeric_series_from_values(item["values"]), pressure_series),
+            loading_score(item["label"], numeric[item["id"]], numeric[pressure_id]),
         ),
-        reverse=True,
     )
-    selected_loading = loading_candidates[0]
-    selected = build_selected_dataset(candidate_map, selected_pressure["id"], selected_loading["id"])
+    loading_id = selected_loading["id"]
+    selected = _selected_data(selected_pressure, selected_loading, pressure_id, loading_id,
+                              numeric[pressure_id], numeric[loading_id])
     warnings = []
     if any(item["branch_guess"] == "desorption" for item in loading_candidates):
         warnings.append("检测到可能的脱附支路列；导入前请在确认窗口中明确选择吸附或脱附列。")
@@ -1090,20 +1099,7 @@ def inspect_numeric_table(raw_frame: pd.DataFrame, selected_sheet: str) -> dict:
         **selected,
         "sheet_names": [selected_sheet],
         "selected_sheet": selected_sheet,
-        "candidate_columns": [
-            {
-                "id": item["id"],
-                "label": item["label"],
-                "column_index": item["column_index"],
-                "numeric_count": item["numeric_count"],
-                "role_guess": item["role_guess"],
-                "branch_guess": item["branch_guess"],
-                "unit_guess": item["unit_guess"],
-                "preview": [value for value in item["values"][:12] if value is not None],
-                "values": item["values"],
-            }
-            for item in candidates
-        ],
+        "candidate_columns": candidates,
         "detected_window": {
             "header_row_1based": header_row + 1 if header_row is not None else None,
             "data_start_row_1based": block_start + 1,
@@ -1117,18 +1113,15 @@ def parse_uploaded_table(file_storage, requested_sheet: str | None = None) -> di
     filename = file_storage.filename or "data.txt"
     suffix = Path(filename).suffix.lower()
     file_bytes = file_storage.read()
-    if suffix in {".xlsx", ".xls"}:
-        workbook = pd.ExcelFile(io.BytesIO(file_bytes))
+    if suffix not in {".xlsx", ".xls"}:
+        return inspect_numeric_table(read_text_dataframe(file_bytes), "Data")
+    with pd.ExcelFile(io.BytesIO(file_bytes)) as workbook:
         sheet_names = workbook.sheet_names
         sheet_name = requested_sheet if requested_sheet in sheet_names else sheet_names[0]
         raw_frame = pd.read_excel(workbook, sheet_name=sheet_name, header=None, dtype=object)
-        result = inspect_numeric_table(raw_frame, sheet_name)
-        result["sheet_names"] = sheet_names
-        result["selected_sheet"] = sheet_name
-        return result
-    else:
-        raw_frame = read_text_dataframe(file_bytes)
-        return inspect_numeric_table(raw_frame, "Data")
+    result = inspect_numeric_table(raw_frame, sheet_name)
+    result["sheet_names"] = sheet_names
+    return result
 
 
 def serialize_trace(x_values, y_values):
@@ -1169,6 +1162,13 @@ def pchip_fit_result(pressure, loading, pressure_mode: str, model_label: str) ->
         "pressure_max": safe_float(np.max(pressure)),
         "interpolation": "PCHIP",
     }
+    return _fit_result(model_label, pressure_mode, pressure, loading, observed,
+                       curve_pressure, curve_loading, parameter_summary)
+
+
+def _fit_result(model_label, pressure_mode, pressure, loading, observed, curve_pressure, curve_loading, parameters):
+    data = serialize_trace(pressure, loading)
+    fit = serialize_trace(curve_pressure, curve_loading)
     return {
         "model": model_label,
         "pressure_mode": pressure_mode,
@@ -1176,11 +1176,11 @@ def pchip_fit_result(pressure, loading, pressure_mode: str, model_label: str) ->
         "loading_unit": "mmol/g",
         "r2": safe_float(r_squared(loading, observed)),
         "rmse": safe_float(np.sqrt(np.mean((loading - observed) ** 2))),
-        "parameters": parameter_summary,
-        "data": serialize_trace(pressure, loading),
-        "fit": serialize_trace(curve_pressure, curve_loading),
-        "table_data": dataframe_records(pd.DataFrame({"pressure": pressure, "loading": loading})),
-        "table_fit": dataframe_records(pd.DataFrame({"pressure": curve_pressure, "loading_fit": curve_loading})),
+        "parameters": parameters,
+        "data": data,
+        "fit": fit,
+        "table_data": [{"pressure": p, "loading": n} for p, n in zip(data["x"], data["y"])],
+        "table_fit": [{"pressure": p, "loading_fit": n} for p, n in zip(fit["x"], fit["y"])],
         "explanation": explanation_for(model_label),
     }
 
@@ -1196,12 +1196,8 @@ def fit_isotherm(payload: dict) -> dict:
     loading_unit = payload["loadingUnit"]
     pressure = np.asarray(payload["pressure"], dtype=float)
     loading = convert_loading(payload["loading"], loading_unit)
-    pressure_mode = "absolute"
-    target_mode = "relative" if model_name == "BET" else "absolute"
-    if normalize_text(pressure_unit) in {normalize_text(value) for value in RELATIVE_UNITS}:
-        pressure_mode = "relative"
-    pressure = convert_pressure(pressure, pressure_unit, target_mode, adsorbate, temperature)
-    pressure_mode = target_mode
+    pressure_mode = "relative" if model_name == "BET" else "absolute"
+    pressure = convert_pressure(pressure, pressure_unit, pressure_mode, adsorbate, temperature)
     if model_name == "__pchip__":
         return pchip_fit_result(pressure, loading, pressure_mode, model_label)
     pressure, loading = clean_xy(pressure, loading)
@@ -1215,39 +1211,22 @@ def fit_isotherm(payload: dict) -> dict:
     )
     observed = model_iso.model.loading(np.asarray(pressure, dtype=float))
     curve_pressure = predict_curve_pressures(pressure, pressure_mode)
-    curve_loading = model_iso.model.loading(curve_pressure)
-    return {
-        "model": model_label,
-        "pressure_mode": pressure_mode,
-        "pressure_unit": "p/p0" if pressure_mode == "relative" else "bar",
-        "loading_unit": "mmol/g",
-        "r2": safe_float(r_squared(loading, observed)),
-        "rmse": safe_float(np.sqrt(np.mean((loading - observed) ** 2))),
-        "parameters": {
-            key: safe_float(value) for key, value in model_iso.model.params.items()
-        },
-        "data": serialize_trace(pressure, loading),
-        "fit": serialize_trace(curve_pressure, curve_loading),
-        "table_data": dataframe_records(pd.DataFrame({"pressure": pressure, "loading": loading})),
-        "table_fit": dataframe_records(pd.DataFrame({"pressure": curve_pressure, "loading_fit": curve_loading})),
-        "explanation": explanation_for(model_label),
-    }
+    parameters = {key: safe_float(value) for key, value in model_iso.model.params.items()}
+    return _fit_result(model_label, pressure_mode, pressure, loading, observed,
+                       curve_pressure, model_iso.model.loading(curve_pressure), parameters)
+
+
+def _absolute_data(dataset):
+    temperature = float(dataset["temperature"])
+    pressure = convert_pressure(dataset["pressure"], dataset["pressureUnit"], "absolute",
+                                dataset.get("adsorbate"), temperature)
+    loading = convert_loading(dataset["loading"], dataset["loadingUnit"])
+    return temperature, *clean_xy(pressure, loading)
 
 
 def qst_clausius_clapeyron(datasets: list[dict]) -> dict:
     converted = []
-    temperatures = []
-    for dataset in datasets:
-        temperature = float(dataset["temperature"])
-        pressure = convert_pressure(
-            dataset["pressure"],
-            dataset["pressureUnit"],
-            "absolute",
-            dataset.get("adsorbate"),
-            temperature,
-        )
-        loading = convert_loading(dataset["loading"], dataset["loadingUnit"])
-        pressure, loading = clean_xy(pressure, loading)
+    for temperature, pressure, loading in map(_absolute_data, datasets):
         sorter = np.argsort(loading)
         loading_sorted = loading[sorter]
         pressure_sorted = pressure[sorter]
@@ -1256,7 +1235,6 @@ def qst_clausius_clapeyron(datasets: list[dict]) -> dict:
         if len(unique_loading) < 3:
             raise ValueError("每条等温线在去重后至少需要 3 个装载点。")
         converted.append({"loading": unique_loading, "pressure": unique_pressure, "temperature": temperature})
-        temperatures.append(temperature)
     overlap_min = max(float(dataset["loading"][0]) for dataset in converted)
     overlap_max = min(float(dataset["loading"][-1]) for dataset in converted)
     if overlap_max <= overlap_min:
@@ -1264,11 +1242,11 @@ def qst_clausius_clapeyron(datasets: list[dict]) -> dict:
     loading_grid = np.linspace(overlap_min, overlap_max, 30)
     qst_values = []
     linearities = []
-    for loading_point in loading_grid:
+    interpolated = [np.interp(loading_grid, item["loading"], item["pressure"]) for item in converted]
+    for pressures in zip(*interpolated):
         ln_pressures = []
         inverse_temperatures = []
-        for dataset in converted:
-            pressure_value = np.interp(loading_point, dataset["loading"], dataset["pressure"])
+        for dataset, pressure_value in zip(converted, pressures):
             if pressure_value <= 0:
                 continue
             ln_pressures.append(np.log(pressure_value))
@@ -1296,31 +1274,13 @@ def qst_clausius_clapeyron(datasets: list[dict]) -> dict:
 def qst_virial(datasets: list[dict]) -> dict:
     rows = []
     traces = []
-    for dataset in datasets:
-        temperature = float(dataset["temperature"])
-        pressure = convert_pressure(
-            dataset["pressure"],
-            dataset["pressureUnit"],
-            "absolute",
-            dataset.get("adsorbate"),
-            temperature,
-        )
-        loading = convert_loading(dataset["loading"], dataset["loadingUnit"])
-        pressure, loading = clean_xy(pressure, loading)
+    for temperature, pressure, loading in map(_absolute_data, datasets):
         valid = (pressure > 0) & (loading > 0)
         pressure = pressure[valid]
         loading = loading[valid]
-        for p_value, n_value in zip(pressure, loading):
-            rows.append(
-                [
-                    1 / temperature,
-                    n_value / temperature,
-                    (n_value**2) / temperature,
-                    1,
-                    n_value,
-                    n_value**2,
-                ]
-            )
+        for n in loading:
+            n2 = n**2
+            rows.append([1 / temperature, n / temperature, n2 / temperature, 1, n, n2])
         traces.append({"temperature": temperature, "pressure": pressure, "loading": loading})
     if len(rows) < 6:
         raise ValueError("Virial 拟合点数不足。")
@@ -1394,16 +1354,7 @@ def iast_calculation(payload: dict) -> dict:
         model_name = IAST_MODEL_MAP.get(model_label)
         if not model_name:
             raise ValueError(f"{model_label} 当前不支持 IAST。")
-        temperature = float(component["temperature"])
-        pressure = convert_pressure(
-            component["pressure"],
-            component["pressureUnit"],
-            "absolute",
-            component.get("adsorbate"),
-            temperature,
-        )
-        loading = convert_loading(component["loading"], component["loadingUnit"])
-        pressure, loading = clean_xy(pressure, loading)
+        _, pressure, loading = _absolute_data(component)
         frame = pd.DataFrame({"pressure": pressure, "loading": loading})
         if model_name == "__interp__":
             iast_iso = InterpolatorIsotherm(frame, pressure_key="pressure", loading_key="loading", fill_value=float(np.max(loading)))
@@ -1478,15 +1429,25 @@ def optimize_bet(relative_pressure, loading_mmol_g, cross_section):
     loading_mol = np.asarray(loading_mmol_g, dtype=float) / 1000.0
     best = None
     fallback = None
-    for start in range(0, len(pressure) - 4):
-        for end in range(start + 5, len(pressure) + 1):
-            p_limits = (pressure[start], pressure[end - 1])
-            if not monotonic_rouquerol(pressure, loading_mol, start, end):
+    p_list, n_list = pressure.tolist(), loading_mol.tolist()
+    # A failed Rouquerol step excludes every longer window with the same start.
+    paired = pressure.ndim == 1 and pressure.shape == loading_mol.shape
+    monotone = np.diff(loading_mol * (1 - pressure)) >= -1e-12 if paired else None
+    limit = 0
+    for start in range(len(pressure) - 4):
+        if paired:
+            limit = max(limit, start + 1)
+            while limit < len(pressure) and monotone[limit - 1]:
+                limit += 1
+        else:
+            limit = len(pressure)
+        for end in range(start + 5, limit + 1):
+            if not paired and not monotonic_rouquerol(pressure, loading_mol, start, end):
                 continue
+            p_limits = (pressure[start], pressure[end - 1])
             try:
-                area, c_const, n_monolayer, p_monolayer, slope, intercept, p_min, p_max, corr = area_BET_raw(
-                    pressure.tolist(),
-                    loading_mol.tolist(),
+                area, c_const, n_monolayer, p_monolayer, slope, intercept, _, _, corr = area_BET_raw(
+                    p_list, n_list,
                     cross_section,
                     p_limits=p_limits,
                 )
@@ -1535,9 +1496,7 @@ def peak_from_distribution(widths, distribution):
 def bet_psd_calculation(payload: dict) -> dict:
     adsorbate = payload["adsorbate"]
     temperature = float(payload["temperature"])
-    allowed_key = (normalize_text(adsorbate).replace(" ", ""), int(round(temperature)))
-    normalized_allowed = {(normalize_text(name).replace(" ", ""), temp) for name, temp in BET_ALLOWED}
-    if allowed_key not in normalized_allowed:
+    if (normalize_text(adsorbate), int(round(temperature))) not in _BET_KEYS:
         raise ValueError("BET/孔径分布模块当前仅接受 77 K N2、87 K Ar、273 K CO2。")
     pressure_rel = convert_pressure(
         payload["pressure"],
@@ -1652,22 +1611,21 @@ def bet_psd_calculation(payload: dict) -> dict:
         },
         "explanation": explanation_for("BET-PSD"),
     }
-    if classical:
-        response["classical_psd"] = {
-            "model": classical_model,
-            "pore_widths_nm": [safe_float(value) for value in classical.get("pore_widths", [])],
-            "distribution": [safe_float(value) for value in classical.get("pore_distribution", [])],
-            "peak_pore_width_nm": peak_from_distribution(classical.get("pore_widths", []), classical.get("pore_distribution", [])),
-        }
-        if "pore_volumes" in classical:
-            response["classical_psd"]["pore_volumes_cm3_g"] = [safe_float(value) for value in classical.get("pore_volumes", [])]
-    if dft_result:
-        response["dft_psd"] = {
-            "kernel": kernel_name,
-            "pore_widths_nm": [safe_float(value) for value in dft_result.get("pore_widths", [])],
-            "distribution": [safe_float(value) for value in dft_result.get("pore_distribution", [])],
-            "peak_pore_width_nm": peak_from_distribution(dft_result.get("pore_widths", []), dft_result.get("pore_distribution", [])),
-        }
+    for key, result, label, name in (
+        ("classical_psd", classical, "model", classical_model),
+        ("dft_psd", dft_result, "kernel", kernel_name),
+    ):
+        if result:
+            widths = result.get("pore_widths", [])
+            distribution = result.get("pore_distribution", [])
+            response[key] = {
+                label: name,
+                "pore_widths_nm": [safe_float(value) for value in widths],
+                "distribution": [safe_float(value) for value in distribution],
+                "peak_pore_width_nm": peak_from_distribution(widths, distribution),
+            }
+    if classical and "pore_volumes" in classical:
+        response["classical_psd"]["pore_volumes_cm3_g"] = [safe_float(value) for value in classical["pore_volumes"]]
     return response
 
 
@@ -1687,12 +1645,7 @@ def api_adsorbates():
     if not query:
         return jsonify({"items": ADSORBATE_LIBRARY})
     normalized = normalize_text(query)
-    items = []
-    for item in ADSORBATE_LIBRARY:
-        haystack = [item["zh"], item["en"], item["formula"], item["key"]]
-        haystack.extend(item["aliases"])
-        if any(normalized in normalize_text(token) for token in haystack if token):
-            items.append(item)
+    items = [item for item, tokens in _ADSORBATE_SEARCH if any(normalized in token for token in tokens)]
     return jsonify({"items": items})
 
 
@@ -1707,12 +1660,16 @@ def api_parse_file():
         return jsonify({"error": str(exc)}), 400
 
 
-@app.post("/api/isotherm-fit")
-def api_isotherm_fit():
+def _calculate(fn):
     try:
-        return jsonify(fit_isotherm(request.get_json(force=True)))
+        return jsonify(fn(request.get_json(force=True)))
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+@app.post("/api/isotherm-fit")
+def api_isotherm_fit():
+    return _calculate(fit_isotherm)
 
 
 @app.post("/api/qst")
@@ -1732,18 +1689,12 @@ def api_qst():
 
 @app.post("/api/iast")
 def api_iast():
-    try:
-        return jsonify(iast_calculation(request.get_json(force=True)))
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 400
+    return _calculate(iast_calculation)
 
 
 @app.post("/api/bet-psd")
 def api_bet_psd():
-    try:
-        return jsonify(bet_psd_calculation(request.get_json(force=True)))
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 400
+    return _calculate(bet_psd_calculation)
 
 
 if __name__ == "__main__":
